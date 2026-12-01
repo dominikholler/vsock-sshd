@@ -30,4 +30,4 @@ Guidelines for contributing to `vsock-sshd`.
    - Qodo: `@qodo I pushed fixes for the open findings, can you review this PR again?`
    - CodeRabbit: `@coderabbitai review`
 4. **Always check bot replies on existing review threads**, not only top-level issue comments, until all actionable feedback is resolved.
-5. **GitHub CLI note**: `gh pr view` / `gh pr edit` may fail due to GraphQL classic-project deprecation; use `gh api` REST endpoints (`/pulls/<n>`, `/pulls/<n>/comments/<id>/replies`, `/issues/<n>/comments`) or `gh api graphql` instead.
+5. **GitHub CLI note**: `gh pr view` / `gh pr edit` may fail due to GraphQL classic-project deprecation; use `gh api` REST endpoints (`/repos/{owner}/{repo}/pulls/<n>`, `/repos/{owner}/{repo}/pulls/<n>/comments/<id>/replies`, `/repos/{owner}/{repo}/issues/<n>/comments`) or `gh api graphql` instead.
