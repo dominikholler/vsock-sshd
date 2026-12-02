@@ -22,19 +22,52 @@ pub enum StdioTransport {
     },
 }
 
+/// OS-level stdio state prepared before building a Tokio runtime.
+///
+/// Preparing before runtime construction ensures Unix socket duplication and
+/// `/dev/null` redirection run before Tokio opens reactor file descriptors.
+pub enum PreparedStdioTransport {
+    #[cfg(unix)]
+    UnixSocket(std::os::fd::OwnedFd),
+    Pipes,
+}
+
 impl StdioTransport {
-    pub fn from_stdio() -> io::Result<Self> {
+    /// Inspect stdio and isolate inherited Unix sockets before runtime startup.
+    ///
+    /// On Unix, when fd 0 is an inherited socket (`S_ISSOCK`), this duplicates
+    /// the socket with `FD_CLOEXEC` and redirects process-wide fds `0` and `1`
+    /// to `/dev/null` (while preserving fd `2` for logging/journald).
+    pub fn prepare_from_stdio() -> io::Result<PreparedStdioTransport> {
         #[cfg(unix)]
         {
-            if let Some(sock) = unix_socket::try_from_stdin_socket()? {
-                return Ok(Self::UnixSocket(sock));
+            if let Some(owned) = unix_socket::prepare_stdin_socket()? {
+                return Ok(PreparedStdioTransport::UnixSocket(owned));
             }
         }
 
-        Ok(Self::Pipes {
-            stdin: tokio::io::stdin(),
-            stdout: tokio::io::stdout(),
-        })
+        Ok(PreparedStdioTransport::Pipes)
+    }
+
+    /// Finish wrapping a [`PreparedStdioTransport`] inside a Tokio runtime.
+    pub fn from_prepared(prepared: PreparedStdioTransport) -> io::Result<Self> {
+        match prepared {
+            #[cfg(unix)]
+            PreparedStdioTransport::UnixSocket(owned) => {
+                unix_socket::AsyncSocketFd::from_owned_fd(owned).map(Self::UnixSocket)
+            }
+            PreparedStdioTransport::Pipes => Ok(Self::Pipes {
+                stdin: tokio::io::stdin(),
+                stdout: tokio::io::stdout(),
+            }),
+        }
+    }
+
+    /// Convenience helper combining [`Self::prepare_from_stdio`] and
+    /// [`Self::from_prepared`] when a Tokio runtime is already active and stdio
+    /// redirection before reactor creation is not needed.
+    pub fn from_stdio() -> io::Result<Self> {
+        Self::from_prepared(Self::prepare_from_stdio()?)
     }
 }
 
@@ -159,7 +192,7 @@ mod unix_socket {
     }
 
     impl AsyncSocketFd {
-        fn from_owned_fd(owned: OwnedFd) -> io::Result<Self> {
+        pub(super) fn from_owned_fd(owned: OwnedFd) -> io::Result<Self> {
             set_nonblocking(owned.as_raw_fd())?;
             Ok(Self {
                 inner: unsafe { AsyncFd::register(owned)? },
@@ -222,9 +255,58 @@ mod unix_socket {
         }
     }
 
+    fn dup2_retry(old_fd: RawFd, new_fd: RawFd) -> io::Result<()> {
+        loop {
+            if unsafe { libc::dup2(old_fd, new_fd) } >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn open_devnull_above_stdio() -> io::Result<OwnedFd> {
+        let devnull = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
+        let fd = OwnedFd::from(devnull);
+        if fd.as_raw_fd() > libc::STDERR_FILENO {
+            return Ok(fd);
+        }
+
+        // If fd 1 or fd 2 was closed at startup, open() may reuse that slot.
+        // Duplicate strictly above fd 2 first so dup2(fd, fd) cannot leave
+        // FD_CLOEXEC set and closing the temporary fd never closes fd 1.
+        let high_fd = unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_DUPFD_CLOEXEC,
+                libc::STDERR_FILENO + 1,
+            )
+        };
+        if high_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop(fd);
+        Ok(unsafe { OwnedFd::from_raw_fd(high_fd) })
+    }
+
+    /// Redirect process-wide stdin (fd 0) and stdout (fd 1) to `/dev/null`
+    /// while preserving stderr (fd 2) for diagnostics and systemd journal logs.
+    fn redirect_stdin_stdout_to_devnull() -> io::Result<()> {
+        let devnull = open_devnull_above_stdio()?;
+        dup2_retry(devnull.as_raw_fd(), libc::STDIN_FILENO)?;
+        dup2_retry(devnull.as_raw_fd(), libc::STDOUT_FILENO)?;
+        Ok(())
+    }
+
     /// Detect if fd 0 is an inherited socket (e.g. systemd `AF_VSOCK` socket
-    /// activation) and duplicate it into a non-blocking `AsyncFd`.
-    pub fn try_from_stdin_socket() -> io::Result<Option<AsyncSocketFd>> {
+    /// activation), duplicate it with `FD_CLOEXEC`, and isolate original fds 0
+    /// and 1 by redirecting them to `/dev/null` before runtime startup.
+    pub fn prepare_stdin_socket() -> io::Result<Option<OwnedFd>> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(libc::STDIN_FILENO, &mut st) } != 0 {
             return Err(io::Error::last_os_error());
@@ -241,7 +323,8 @@ mod unix_socket {
         }
 
         let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
-        AsyncSocketFd::from_owned_fd(owned).map(Some)
+        redirect_stdin_stdout_to_devnull()?;
+        Ok(Some(owned))
     }
 
     impl AsyncRead for AsyncSocketFd {
@@ -496,6 +579,277 @@ mod unix_socket {
                 assert_eq!(&total[stuffed_bytes..], tail);
             };
             tokio::join!(write_task, peer_drain_task);
+        }
+
+        const SUBPROCESS_MODE_ENV: &str = "VSOCK_SSHD_TEST_STDIO_MODE";
+        const SUBPROCESS_SOCK_FD_ENV: &str = "VSOCK_SSHD_TEST_SOCK_FD";
+        const SUBPROCESS_SOCK_ID_ENV: &str = "VSOCK_SSHD_TEST_SOCK_ID";
+
+        fn subprocess_entry_filter() -> String {
+            let prefix = module_path!()
+                .split_once("::")
+                .map_or(module_path!(), |(_, rest)| rest);
+            format!("{prefix}::subprocess_stdio_isolation_entry")
+        }
+
+        fn fstat_fd(fd: RawFd) -> libc::stat {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::fstat(fd, &mut st) },
+                0,
+                "fstat({fd}) failed: {}",
+                io::Error::last_os_error()
+            );
+            st
+        }
+
+        fn stat_devnull() -> libc::stat {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::stat(c"/dev/null".as_ptr(), &mut st) },
+                0,
+                "stat(/dev/null) failed: {}",
+                io::Error::last_os_error()
+            );
+            st
+        }
+
+        fn assert_fd_is_devnull(fd: RawFd) {
+            let st = fstat_fd(fd);
+            let null_st = stat_devnull();
+            assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFCHR);
+            assert_eq!(st.st_dev, null_st.st_dev);
+            assert_eq!(st.st_rdev, null_st.st_rdev);
+
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fd_flags >= 0, "fcntl(F_GETFD) failed on fd {fd}");
+            assert_eq!(
+                fd_flags & libc::FD_CLOEXEC,
+                0,
+                "fd {fd} redirected to /dev/null should not carry FD_CLOEXEC"
+            );
+        }
+
+        #[test]
+        fn subprocess_stdio_isolation_entry() {
+            let Ok(mode) = std::env::var(SUBPROCESS_MODE_ENV) else {
+                return;
+            };
+
+            match mode.as_str() {
+                "socket_stdio" => {
+                    // Mirror systemd StandardInput=socket + StandardOutput=socket.
+                    assert_eq!(
+                        unsafe { libc::dup2(libc::STDIN_FILENO, libc::STDOUT_FILENO) },
+                        libc::STDOUT_FILENO
+                    );
+
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+
+                    rt.block_on(async {
+                        let mut transport = super::super::StdioTransport::from_stdio().unwrap();
+                        let (dup_fd, sock_id) = match &transport {
+                            super::super::StdioTransport::UnixSocket(sock) => {
+                                let fd = sock.inner.as_raw_fd();
+                                assert!(fd >= 3, "socket fd must be duplicated above stdio");
+                                let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                                assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+                                let st = fstat_fd(fd);
+                                (fd, format!("{}:{}", st.st_dev, st.st_ino))
+                            }
+                            super::super::StdioTransport::Pipes { .. } => {
+                                panic!("expected UnixSocket transport")
+                            }
+                        };
+
+                        assert_fd_is_devnull(libc::STDIN_FILENO);
+                        assert_fd_is_devnull(libc::STDOUT_FILENO);
+
+                        // Reads from stdin must immediately hit EOF without stealing socket data.
+                        let mut stdin_buf = [0u8; 16];
+                        assert_eq!(std::io::stdin().read(&mut stdin_buf).unwrap(), 0);
+
+                        // Writes to stdout (high-level and raw fd 1) must sink into /dev/null.
+                        std::io::stdout().write_all(b"leaked-stdout\n").unwrap();
+                        std::io::stdout().flush().unwrap();
+                        let raw_msg = b"leaked-raw-fd1\n";
+                        assert_eq!(
+                            unsafe {
+                                libc::write(
+                                    libc::STDOUT_FILENO,
+                                    raw_msg.as_ptr().cast(),
+                                    raw_msg.len(),
+                                )
+                            },
+                            raw_msg.len() as isize
+                        );
+
+                        // Stderr must remain intact for daemon logs / systemd journald.
+                        std::io::stderr().write_all(b"STDERR_INTACT\n").unwrap();
+                        std::io::stderr().flush().unwrap();
+
+                        // Grandchild with inherited stdio must see /dev/null and no transport fd.
+                        let grandchild_status =
+                            std::process::Command::new(std::env::current_exe().unwrap())
+                                .args(["--exact", &subprocess_entry_filter(), "--nocapture"])
+                                .env(SUBPROCESS_MODE_ENV, "grandchild_check")
+                                .env(SUBPROCESS_SOCK_FD_ENV, dup_fd.to_string())
+                                .env(SUBPROCESS_SOCK_ID_ENV, &sock_id)
+                                .status()
+                                .unwrap();
+                        assert!(grandchild_status.success());
+
+                        // Socket transport must still receive queued peer bytes and reply cleanly.
+                        let mut incoming = [0u8; 10];
+                        transport.read_exact(&mut incoming).await.unwrap();
+                        assert_eq!(&incoming, b"to-socket\n");
+                        transport.write_all(b"from-socket\n").await.unwrap();
+                        transport.shutdown().await.unwrap();
+                    });
+                }
+                "closed_stdout" => {
+                    // Close fd 1 and run prepare_from_stdio() before building the Tokio
+                    // runtime so /dev/null claims fd 1 before Tokio's epoll poller does.
+                    assert_eq!(unsafe { libc::close(libc::STDOUT_FILENO) }, 0);
+                    let prepared = super::super::StdioTransport::prepare_from_stdio().unwrap();
+                    assert_fd_is_devnull(libc::STDIN_FILENO);
+                    assert_fd_is_devnull(libc::STDOUT_FILENO);
+
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+
+                    rt.block_on(async {
+                        let mut transport =
+                            super::super::StdioTransport::from_prepared(prepared).unwrap();
+                        assert!(matches!(
+                            transport,
+                            super::super::StdioTransport::UnixSocket(_)
+                        ));
+                        let mut incoming = [0u8; 10];
+                        transport.read_exact(&mut incoming).await.unwrap();
+                        assert_eq!(&incoming, b"to-socket\n");
+                        transport.write_all(b"from-socket\n").await.unwrap();
+                        transport.shutdown().await.unwrap();
+                    });
+                }
+                "grandchild_check" => {
+                    assert_fd_is_devnull(libc::STDIN_FILENO);
+                    assert_fd_is_devnull(libc::STDOUT_FILENO);
+
+                    let dup_fd: RawFd = std::env::var(SUBPROCESS_SOCK_FD_ENV)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let forbidden_id = std::env::var(SUBPROCESS_SOCK_ID_ENV).unwrap();
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(dup_fd, &mut st) } == 0 {
+                        let actual_id = format!("{}:{}", st.st_dev, st.st_ino);
+                        assert_ne!(
+                            actual_id, forbidden_id,
+                            "grandchild unexpectedly inherited transport socket"
+                        );
+                    }
+                }
+                "pipes" => {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+
+                    rt.block_on(async {
+                        let mut transport = super::super::StdioTransport::from_stdio().unwrap();
+                        assert!(matches!(
+                            transport,
+                            super::super::StdioTransport::Pipes { .. }
+                        ));
+                        assert_eq!(
+                            fstat_fd(libc::STDIN_FILENO).st_mode & libc::S_IFMT,
+                            libc::S_IFIFO
+                        );
+                        assert_eq!(
+                            fstat_fd(libc::STDOUT_FILENO).st_mode & libc::S_IFMT,
+                            libc::S_IFIFO
+                        );
+
+                        let mut incoming = Vec::new();
+                        transport.read_to_end(&mut incoming).await.unwrap();
+                        assert_eq!(incoming, b"pipe-in");
+                        transport.write_all(b"\nPIPE_OUT\n").await.unwrap();
+                        transport.flush().await.unwrap();
+                    });
+                }
+                other => panic!("unexpected subprocess mode: {other}"),
+            }
+        }
+
+        fn run_socket_isolation_case(mode: &str) -> std::process::Output {
+            let (mut parent_sock, child_sock) = UnixStream::pair().unwrap();
+            parent_sock.write_all(b"to-socket\n").unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &subprocess_entry_filter(), "--nocapture"])
+                .env(SUBPROCESS_MODE_ENV, mode)
+                .stdin(std::process::Stdio::from(OwnedFd::from(child_sock)))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "child failed: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            let mut received = Vec::new();
+            parent_sock.read_to_end(&mut received).unwrap();
+            assert_eq!(received, b"from-socket\n");
+            output
+        }
+
+        #[test]
+        fn socket_mode_redirects_stdin_and_stdout_to_devnull_and_preserves_stderr() {
+            let output = run_socket_isolation_case("socket_stdio");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("STDERR_INTACT\n"),
+                "stderr should remain wired: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        #[test]
+        fn socket_mode_handles_closed_stdout_during_devnull_redirect() {
+            run_socket_isolation_case("closed_stdout");
+        }
+
+        #[test]
+        fn pipe_mode_leaves_stdio_unchanged() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &subprocess_entry_filter(), "--nocapture"])
+                .env(SUBPROCESS_MODE_ENV, "pipes")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+
+            child.stdin.take().unwrap().write_all(b"pipe-in").unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("PIPE_OUT"),
+                "expected pipe output in stdout, got {:?}",
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
     }
 }

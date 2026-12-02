@@ -94,18 +94,25 @@ fn main() -> Result<()> {
                 )
                 .init();
 
+            let prepared_stream = transport::StdioTransport::prepare_from_stdio()
+                .context("failed to initialize stdio/vsock transport")?;
+
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(2)
                 .build()
                 .context("failed to build tokio runtime")?;
 
-            rt.block_on(run_daemon(host_key, authorized_keys))
+            rt.block_on(run_daemon(host_key, authorized_keys, prepared_stream))
         }
     }
 }
 
-async fn run_daemon(host_key_path: PathBuf, authorized_keys_path: Option<PathBuf>) -> Result<()> {
+async fn run_daemon(
+    host_key_path: PathBuf,
+    authorized_keys_path: Option<PathBuf>,
+    prepared_stream: transport::PreparedStdioTransport,
+) -> Result<()> {
     let host_key = load_or_create_host_key(&host_key_path)
         .with_context(|| format!("failed to load host key at {}", host_key_path.display()))?;
 
@@ -120,7 +127,7 @@ async fn run_daemon(host_key_path: PathBuf, authorized_keys_path: Option<PathBuf
         ..Default::default()
     };
 
-    let stream = transport::StdioTransport::from_stdio()
+    let stream = transport::StdioTransport::from_prepared(prepared_stream)
         .context("failed to initialize stdio/vsock transport")?;
 
     info!("starting vsock-sshd session on stdio transport");

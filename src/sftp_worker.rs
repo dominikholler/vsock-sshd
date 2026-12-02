@@ -103,13 +103,15 @@ impl WorkerHandler {
 
 /// Entry point for `vsock-sshd --internal-sftp` running as the impersonated OS user.
 pub fn run() -> Result<()> {
+    let prepared = StdioTransport::prepare_from_stdio()
+        .context("failed to initialize SFTP worker stdio stream")?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to build SFTP worker runtime")?;
 
     rt.block_on(async {
-        let stream = StdioTransport::from_stdio()
+        let stream = StdioTransport::from_prepared(prepared)
             .context("failed to initialize SFTP worker stdio stream")?;
         run_on_stream(stream).await;
         Ok(())
