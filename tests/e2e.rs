@@ -832,3 +832,126 @@ async fn e2e_custom_authorized_keys_directory_mode() {
     drop(session);
     let _ = child.wait().await;
 }
+
+async fn run_e2e_socket_mode(close_stdout: bool) {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_vsock-sshd"));
+    assert!(binary_path.exists(), "binary must exist at {binary_path:?}");
+
+    let tmp_dir = tempfile::tempdir().expect("create tempdir");
+    let host_key_path = tmp_dir.path().join("ssh_host_ed25519_key");
+    let auth_keys_path = tmp_dir.path().join("authorized_keys");
+
+    let mut rng = rand::rng();
+    let client_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("client keygen");
+    let client_pub_openssh = client_key
+        .public_key()
+        .to_openssh()
+        .expect("encode public key");
+    write_strict_auth_keys(&auth_keys_path, &format!("{client_pub_openssh}\n"));
+
+    let username = get_current_username();
+    let (client_sock, daemon_sock) = StdUnixStream::pair().expect("socketpair");
+    let daemon_sock_out = daemon_sock.try_clone().expect("clone daemon socket");
+    client_sock
+        .set_nonblocking(true)
+        .expect("set client socket nonblocking");
+    let stream = tokio::net::UnixStream::from_std(client_sock).expect("tokio UnixStream");
+
+    let mut cmd = tokio::process::Command::new(&binary_path);
+    cmd.arg("-i")
+        .arg("--host-key")
+        .arg(&host_key_path)
+        .arg("--authorized-keys")
+        .arg(&auth_keys_path)
+        .stdin(std::process::Stdio::from(OwnedFd::from(daemon_sock)))
+        .stdout(std::process::Stdio::from(OwnedFd::from(daemon_sock_out)))
+        .stderr(std::process::Stdio::inherit());
+
+    if close_stdout {
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::close(libc::STDOUT_FILENO) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn().expect("spawn vsock-sshd on inherited socket");
+
+    let client_cfg = Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    });
+
+    let mut session = client::connect_stream(client_cfg, stream, TestClientHandler)
+        .await
+        .expect("client handshake over unix socket");
+
+    let auth_res = session
+        .authenticate_publickey(
+            &username,
+            PrivateKeyWithHashAlg::new(Arc::new(client_key), None),
+        )
+        .await
+        .expect("publickey auth exchange");
+    assert!(auth_res.success(), "socket-mode authentication failed");
+
+    #[cfg(target_os = "linux")]
+    {
+        let pid = child.id().expect("child pid");
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{pid}/fd/0")).expect("readlink fd 0"),
+            PathBuf::from("/dev/null")
+        );
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{pid}/fd/1")).expect("readlink fd 1"),
+            PathBuf::from("/dev/null")
+        );
+    }
+
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .expect("channel open session");
+    channel
+        .exec(true, "echo 'hello from socket mode'")
+        .await
+        .expect("exec command");
+
+    let mut stdout_output = Vec::new();
+    let mut exit_code = None;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            russh::ChannelMsg::Data { data } => stdout_output.extend_from_slice(&data),
+            russh::ChannelMsg::ExitStatus { exit_status } => exit_code = Some(exit_status),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        String::from_utf8_lossy(&stdout_output).trim(),
+        "hello from socket mode"
+    );
+    assert_eq!(exit_code, Some(0));
+
+    drop(channel);
+    drop(session);
+
+    let status = child.wait().await.expect("child exit status");
+    assert!(status.success(), "vsock-sshd exited with non-zero status");
+}
+
+#[tokio::test]
+async fn e2e_socket_mode_ssh_command_execution_and_stdio_isolation() {
+    run_e2e_socket_mode(false).await;
+}
+
+#[tokio::test]
+async fn e2e_socket_mode_works_with_closed_stdout_at_startup() {
+    run_e2e_socket_mode(true).await;
+}
