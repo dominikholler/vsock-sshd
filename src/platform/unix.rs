@@ -14,6 +14,7 @@ use tokio::process::Command;
 use super::{current_exe_path, SpawnedChild};
 
 const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1024 * 1024;
+const MAX_HOST_KEY_BYTES: u64 = 64 * 1024;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 static HOST_KEY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -614,6 +615,83 @@ pub fn write_host_key_strict(path: &Path, pem: &[u8]) -> Result<()> {
 
     sync_dir_best_effort(&dir_fd);
     Ok(())
+}
+
+/// Open and validate an existing host private key fail-closed:
+/// - Rejects symlinks (`O_NOFOLLOW`) on any path component.
+/// - Requires immediate parent directory to be owned by root or `geteuid()` and not group/world-writable.
+/// - Requires regular file, owned by root or `geteuid()`, with no group/world permissions (`mode & 0o077 == 0`).
+/// - Returns `Ok(None)` if the key (or its missing parent directory) does not exist yet.
+pub fn read_host_key_strict(path: &Path) -> Result<Option<String>> {
+    let (parent, c_target) = host_key_parent_and_name(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("host key path {} is a symlink (refused)", path.display());
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    let effective_uid = unsafe { libc::geteuid() };
+    let parent_dir = match open_dir_no_symlinks(parent) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if err.chain().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+            }) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+    verify_dir_fd_strict(&parent_dir, parent, effective_uid)?;
+
+    let fd = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            c_target.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| format!("failed to open host key {}", path.display()));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("host key {} is not a regular file", path.display());
+    }
+    if !is_trusted_host_key_owner(meta.uid(), effective_uid) {
+        bail!(
+            "host key {} has untrusted owner uid {} (expected 0 or {})",
+            path.display(),
+            meta.uid(),
+            effective_uid
+        );
+    }
+    if (meta.mode() & 0o077) != 0 {
+        bail!(
+            "host key {} has unsafe permissions {:o} (group/world access forbidden)",
+            path.display(),
+            meta.mode() & 0o777
+        );
+    }
+    if meta.len() > MAX_HOST_KEY_BYTES {
+        bail!("host key {} exceeds 64 KiB limit", path.display());
+    }
+
+    let mut contents = String::new();
+    let mut reader = file.take(MAX_HOST_KEY_BYTES + 1);
+    reader.read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_HOST_KEY_BYTES {
+        bail!("host key {} exceeds 64 KiB limit", path.display());
+    }
+    Ok(Some(contents))
 }
 
 /// Thread-safe lookup against system NSS / `/etc/passwd` via `getpwnam_r`.
@@ -1495,6 +1573,108 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "unexpected leftover temp directories: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn read_host_key_strict_validates_perms_owner_type_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("keys");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let key_path = dir.join("ssh_host_ed25519_key");
+        // Missing key and missing subdirectory both yield Ok(None).
+        assert_eq!(read_host_key_strict(&key_path).unwrap(), None);
+        assert_eq!(
+            read_host_key_strict(&dir.join("missing").join("key")).unwrap(),
+            None
+        );
+
+        std::fs::write(&key_path, "valid-key-pem").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_host_key_strict(&key_path).unwrap().as_deref(),
+            Some("valid-key-pem")
+        );
+
+        // Read-only owner mode 0400 also has zero group/world permissions.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            read_host_key_strict(&key_path).unwrap().as_deref(),
+            Some("valid-key-pem")
+        );
+
+        // Any group or world permission bit must be rejected fail-closed.
+        for bad_mode in [0o644, 0o640, 0o620, 0o604] {
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                read_host_key_strict(&key_path).is_err(),
+                "mode {bad_mode:o} must be rejected"
+            );
+        }
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Untrusted group/world-writable parent dir must be rejected.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(read_host_key_strict(&key_path).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlink key and symlink ancestor must be rejected.
+        let sym_key = dir.join("sym_key");
+        symlink(&key_path, &sym_key).unwrap();
+        assert!(read_host_key_strict(&sym_key).is_err());
+        let sym_dir = tmp.path().join("sym_dir");
+        symlink(&dir, &sym_dir).unwrap();
+        assert!(read_host_key_strict(&sym_dir.join("ssh_host_ed25519_key")).is_err());
+
+        // Directory at key path and oversized key (> 64 KiB) must be rejected.
+        let subdir = dir.join("dir_as_key");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_host_key_strict(&subdir).is_err());
+
+        let big_key = dir.join("oversized_key");
+        std::fs::write(&big_key, vec![b'A'; (MAX_HOST_KEY_BYTES + 1) as usize]).unwrap();
+        std::fs::set_permissions(&big_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_host_key_strict(&big_key).is_err());
+
+        // Owner policy: root only accepts uid 0; non-root accepts 0 or own euid.
+        assert!(is_trusted_host_key_owner(0, 0));
+        assert!(!is_trusted_host_key_owner(1000, 0));
+        assert!(is_trusted_host_key_owner(0, 1000));
+        assert!(is_trusted_host_key_owner(1000, 1000));
+        assert!(!is_trusted_host_key_owner(1001, 1000));
+    }
+
+    #[test]
+    fn host_key_paths_reject_trailing_slashes_and_dot_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for raw_suffix in ["host/", "host/.", "host/..", ".", "..", ""] {
+            let invalid = if raw_suffix.is_empty() {
+                PathBuf::from("")
+            } else {
+                PathBuf::from(format!("{}/{}", tmp.path().display(), raw_suffix))
+            };
+            assert!(
+                write_host_key_strict(&invalid, b"dummy").is_err(),
+                "write_host_key_strict must reject directory-like path {:?}",
+                invalid
+            );
+            assert!(
+                read_host_key_strict(&invalid).is_err(),
+                "read_host_key_strict must reject directory-like path {:?}",
+                invalid
+            );
+        }
+
+        // Plain filename inside directory remains valid.
+        let valid = tmp.path().join("host");
+        write_host_key_strict(&valid, b"valid-host").unwrap();
+        assert_eq!(
+            read_host_key_strict(&valid).unwrap().as_deref(),
+            Some("valid-host")
         );
     }
 }

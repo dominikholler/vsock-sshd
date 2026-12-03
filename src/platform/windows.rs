@@ -69,6 +69,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use super::{current_exe_path, SpawnedChild};
 
 const MAX_AUTHORIZED_KEYS_BYTES: u64 = 1024 * 1024;
+const MAX_HOST_KEY_BYTES: u64 = 64 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WRITE_PERMS: u32 = 0x0002 // FILE_WRITE_DATA / FILE_ADD_FILE
     | 0x0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
@@ -566,6 +567,35 @@ fn create_exclusive_temp_host_key(
     .into())
 }
 
+fn host_key_parent_and_name(path: &Path) -> Result<(&Path, &OsStr, Vec<u16>)> {
+    let wide_full: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let ends_with_sep = wide_full.ends_with(&[b'/' as u16])
+        || wide_full.ends_with(&[b'\\' as u16])
+        || wide_full.ends_with(&[b'/' as u16, b'.' as u16])
+        || wide_full.ends_with(&[b'\\' as u16, b'.' as u16])
+        || wide_full.ends_with(&[b'/' as u16, b'.' as u16, b'.' as u16])
+        || wide_full.ends_with(&[b'\\' as u16, b'.' as u16, b'.' as u16]);
+    if wide_full.is_empty()
+        || wide_full == [b'.' as u16]
+        || wide_full == [b'.' as u16, b'.' as u16]
+        || ends_with_sep
+    {
+        bail!("host key path must include a file name");
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        bail!("parent directory traversal ('..') is not permitted in host key paths");
+    }
+    let target_name = path
+        .file_name()
+        .context("host key path must include a file name")?;
+    let target_wide = validate_single_component(target_name)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok((parent, target_name, target_wide))
+}
+
 /// Atomically publish a new host private key with a `SE_DACL_PROTECTED` ACL
 /// (`SYSTEM` and `Administrators` only in service mode) via a same-directory temp
 /// file and no-replace `NtSetInformationFile(FileRenameInformation)`, refusing
@@ -597,17 +627,7 @@ pub fn write_host_key_strict(path: &Path, pem: &[u8]) -> Result<()> {
         }
     }
 
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        bail!("parent directory traversal ('..') is not permitted in host key paths");
-    }
-    let target_name = path
-        .file_name()
-        .context("host key path must include a file name")?;
-    let target_wide = validate_single_component(target_name)?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let (parent, target_name, target_wide) = host_key_parent_and_name(path)?;
 
     let proc_user_sid = current_process_non_privileged_sid()?;
     let parent_dir = ensure_host_key_dir_no_reparse(parent, proc_user_sid.as_deref())?;
@@ -683,6 +703,139 @@ pub fn write_host_key_strict(path: &Path, pem: &[u8]) -> Result<()> {
     guard.delete_on_drop = false;
     drop(guard);
     Ok(())
+}
+
+fn legacy_host_key_acl_context(failed_path: &Path, is_parent: bool) -> String {
+    if is_parent {
+        format!(
+            "host key parent directory {} failed strict ACL verification (fix owner/ACLs directly on `{}` and remove explicit or inherited untrusted grants, e.g. `icacls \"{}\" /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" /remove *S-1-5-32-545`, or remove and recreate the directory on restart only if it is dedicated to vsock-sshd host keys — deleting any keys inside rotates the server host identity for clients; do not delete only the key file while the parent remains untrusted)",
+            failed_path.display(),
+            failed_path.display(),
+            failed_path.display()
+        )
+    } else {
+        format!(
+            "host key file {} failed strict ACL verification (if an untrusted principal may have read this private key, delete and rotate it on restart — note this changes the server host identity for clients — otherwise verify provenance, fix owner/ACLs directly on `{}`, and remove both inherited and explicit untrusted grants, e.g. `icacls \"{}\" /inheritance:r /grant:r \"*S-1-5-18:F\" \"*S-1-5-32-544:F\" /remove *S-1-5-32-545` or `/reset` after locking down the parent directory)",
+            failed_path.display(),
+            failed_path.display(),
+            failed_path.display()
+        )
+    }
+}
+
+fn open_child_no_reparse_retry_sharing_with_budget(
+    dir: &File,
+    name: &OsStr,
+    desired_access: u32,
+    max_attempts: usize,
+    retry_delay: std::time::Duration,
+) -> Result<Option<File>> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut attempt = 0usize;
+    loop {
+        match open_child_no_reparse(dir, name, false, desired_access) {
+            Ok(res) => return Ok(res),
+            Err(err)
+                if attempt + 1 < max_attempts
+                    && err.chain().any(|c| {
+                        c.downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+                    }) =>
+            {
+                attempt += 1;
+                std::thread::sleep(retry_delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn open_child_no_reparse_retry_sharing(
+    dir: &File,
+    name: &OsStr,
+    desired_access: u32,
+) -> Result<Option<File>> {
+    // Cover OS scheduling delays across the brief FileRenameInformation-to-close window
+    // (~500 ms bounded wait) without masking sharing violations as Ok(None).
+    open_child_no_reparse_retry_sharing_with_budget(
+        dir,
+        name,
+        desired_access,
+        100,
+        std::time::Duration::from_millis(5),
+    )
+}
+
+/// Open and validate an existing host private key fail-closed:
+/// - Rejects reparse points on any path component.
+/// - Requires immediate parent directory to have trusted owner and no untrusted write ACE.
+/// - Requires regular file, trusted owner, no untrusted access ACE (including read), and <= 64 KiB.
+/// - Returns `Ok(None)` if the key (or its parent directory) does not exist yet.
+pub fn read_host_key_strict(path: &Path) -> Result<Option<String>> {
+    let (parent, target_name, _) = host_key_parent_and_name(path)?;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 => {
+            bail!(
+                "host key path {} is a reparse point (refused)",
+                path.display()
+            );
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    let Some(parent_dir) = open_dir_no_reparse(parent, true)? else {
+        return Ok(None);
+    };
+    let proc_user_sid = current_process_non_privileged_sid()?;
+    let owner_policy = OwnerPolicy::SystemOrAdmins {
+        allow_trusted_sid: true,
+    };
+    verify_handle_dacl_security(
+        parent_dir.as_raw_handle() as HANDLE,
+        "host key parent directory",
+        owner_policy,
+        proc_user_sid.as_deref(),
+        WRITE_PERMS,
+    )
+    .with_context(|| legacy_host_key_acl_context(parent, true))?;
+
+    let Some(file) = open_child_no_reparse_retry_sharing(
+        &parent_dir,
+        target_name,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let meta = file.metadata()?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!("host key {} is a reparse point (refused)", path.display());
+    }
+    if !meta.is_file() {
+        bail!("host key {} is not a regular file", path.display());
+    }
+    if meta.len() > MAX_HOST_KEY_BYTES {
+        bail!("host key {} exceeds 64 KiB limit", path.display());
+    }
+
+    verify_handle_dacl_security(
+        file.as_raw_handle() as HANDLE,
+        "host key",
+        owner_policy,
+        proc_user_sid.as_deref(),
+        u32::MAX,
+    )
+    .with_context(|| legacy_host_key_acl_context(path, false))?;
+
+    let mut contents = String::new();
+    let mut reader = file.take(MAX_HOST_KEY_BYTES + 1);
+    reader.read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_HOST_KEY_BYTES {
+        bail!("host key {} exceeds 64 KiB limit", path.display());
+    }
+    Ok(Some(contents))
 }
 
 /// Resolve a Windows local or domain account via `LookupAccountNameW`,
@@ -2414,5 +2567,200 @@ mod tests {
         assert!(!owner_policy_allows(true, false, false, user_custom));
         assert!(!owner_policy_allows(false, true, false, user_custom));
         assert!(owner_policy_allows(false, false, true, user_custom));
+    }
+
+    #[test]
+    fn test_read_host_key_strict_validates_dacl_reparse_and_limits() {
+        let user = get_test_user();
+        let tmp = create_trusted_tempdir(&user);
+        let dir = tmp.path().join("keys");
+        std::fs::create_dir(&dir).unwrap();
+
+        let missing = dir.join("missing_key");
+        assert_eq!(read_host_key_strict(&missing).unwrap(), None);
+        assert_eq!(
+            read_host_key_strict(&dir.join("missing_sub").join("k")).unwrap(),
+            None
+        );
+
+        let protected_key = dir.join("ssh_host_ed25519_key");
+        write_host_key_strict(&protected_key, b"valid-host-key").unwrap();
+        assert_eq!(
+            read_host_key_strict(&protected_key).unwrap().as_deref(),
+            Some("valid-host-key")
+        );
+
+        // Inherited BUILTIN\Users read access (e.g. ambient %ProgramData%) must fail closed.
+        let program_data_like = tmp.path().join("program_data_like");
+        std::fs::create_dir(&program_data_like).unwrap();
+        let system_sid = well_known_sid(WinLocalSystemSid);
+        let admins_sid = well_known_sid(WinBuiltinAdministratorsSid);
+        let users_sid = well_known_sid(WinBuiltinUsersSid);
+        let mut acl_buf = vec![0u32; 256];
+        let acl = init_acl(&mut acl_buf);
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        for sid in [
+            system_sid.as_ptr() as PSID,
+            admins_sid.as_ptr() as PSID,
+            user.sid_bytes.as_ptr() as PSID,
+        ] {
+            assert_ne!(
+                unsafe { AddAccessAllowedAceEx(acl, ACL_REVISION, inherit, GENERIC_ALL, sid) },
+                0
+            );
+        }
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    acl,
+                    ACL_REVISION,
+                    inherit,
+                    GENERIC_READ,
+                    users_sid.as_ptr() as PSID,
+                )
+            },
+            0
+        );
+        set_protected_dacl(&program_data_like, acl);
+
+        let inherited_key = program_data_like.join("inherited_permissive_key");
+        std::fs::write(&inherited_key, "should-reject").unwrap();
+        let legacy_err = read_host_key_strict(&inherited_key)
+            .expect_err("host key with inherited BUILTIN\\Users read ACE must be rejected");
+        let legacy_msg = format!("{legacy_err:#}");
+        assert!(
+            legacy_msg.contains("S-1-5-32-545")
+                && legacy_msg.contains("icacls")
+                && legacy_msg.contains(&inherited_key.display().to_string()),
+            "expected offending SID and icacls remediation hint for dir and key file, got: {legacy_msg}"
+        );
+        assert_eq!(std::fs::read(&inherited_key).unwrap(), b"should-reject");
+
+        // Null DACL and untrusted World write ACE must be rejected.
+        let null_dacl_key = dir.join("null_dacl_key");
+        std::fs::write(&null_dacl_key, "k").unwrap();
+        set_protected_dacl(&null_dacl_key, null());
+        assert!(read_host_key_strict(&null_dacl_key).is_err());
+
+        let world_key = dir.join("world_key");
+        std::fs::write(&world_key, "k").unwrap();
+        set_untrusted_world_write_dacl(&world_key, &user);
+        assert!(read_host_key_strict(&world_key).is_err());
+
+        // Reparse point ancestor and oversized key (> 64 KiB) must be rejected.
+        let junction_dir = tmp.path().join("junction_keys");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_dir)
+            .arg(&dir)
+            .status()
+            .expect("invoke cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+        let junction_res = read_host_key_strict(&junction_dir.join("ssh_host_ed25519_key"));
+        let _ = std::fs::remove_dir(&junction_dir);
+        assert!(junction_res.is_err());
+
+        let big_key = dir.join("oversized_key");
+        let big_pem = vec![b'A'; (MAX_HOST_KEY_BYTES + 1) as usize];
+        write_host_key_strict(&big_key, &big_pem).unwrap();
+        assert!(read_host_key_strict(&big_key).is_err());
+    }
+
+    #[test]
+    fn test_host_key_paths_reject_trailing_separators_and_dot_dir() {
+        let user = get_test_user();
+        let tmp = create_trusted_tempdir(&user);
+
+        for raw_suffix in [r"host\", "host/", r"host\.", "host/.", ".", "..", ""] {
+            let invalid = if raw_suffix.is_empty() {
+                PathBuf::from("")
+            } else {
+                PathBuf::from(format!(r"{}\{}", tmp.path().display(), raw_suffix))
+            };
+            assert!(
+                write_host_key_strict(&invalid, b"dummy").is_err(),
+                "write_host_key_strict must reject directory-like path {:?}",
+                invalid
+            );
+            assert!(
+                read_host_key_strict(&invalid).is_err(),
+                "read_host_key_strict must reject directory-like path {:?}",
+                invalid
+            );
+        }
+
+        let valid = tmp.path().join("host");
+        write_host_key_strict(&valid, b"valid-host").unwrap();
+        assert_eq!(
+            read_host_key_strict(&valid).unwrap().as_deref(),
+            Some("valid-host")
+        );
+    }
+
+    #[test]
+    fn test_legacy_host_key_acl_context_distinguishes_parent_and_key() {
+        let parent_msg = legacy_host_key_acl_context(Path::new(r"C:\ProgramData\vsock-sshd"), true);
+        assert!(parent_msg.contains("parent directory"));
+        assert!(parent_msg.contains(r"C:\ProgramData\vsock-sshd"));
+        assert!(parent_msg.contains("do not delete only the key file"));
+        assert!(parent_msg.contains("dedicated to vsock-sshd"));
+
+        let key_msg = legacy_host_key_acl_context(
+            Path::new(r"C:\ProgramData\vsock-sshd\ssh_host_ed25519_key"),
+            false,
+        );
+        assert!(key_msg.contains("host key file"));
+        assert!(key_msg.contains("delete and rotate it on restart"));
+        assert!(key_msg.contains("changes the server host identity"));
+    }
+
+    #[test]
+    fn test_read_host_key_strict_retries_sharing_violation_across_publish_window() {
+        let user = get_test_user();
+        let tmp = create_trusted_tempdir(&user);
+        let dir = tmp.path().join("keys");
+        let key_path = dir.join("shared_host_key");
+        write_host_key_strict(&key_path, b"concurrent-win-key").unwrap();
+
+        // Hold an exclusive share_mode(0) write handle beyond 25ms (60ms) to verify
+        // read_host_key_strict covers scheduler delays during publication.
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&key_path)
+            .unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                drop(lock_file);
+            });
+            assert_eq!(
+                read_host_key_strict(&key_path).unwrap().as_deref(),
+                Some("concurrent-win-key")
+            );
+        });
+
+        // A sharing violation outliving the bounded retry must fail closed, never return Ok(None).
+        let persistent_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&key_path)
+            .unwrap();
+        let proc_user_sid = current_process_non_privileged_sid().unwrap();
+        let parent_dir = ensure_host_key_dir_no_reparse(&dir, proc_user_sid.as_deref()).unwrap();
+        let exhausted = open_child_no_reparse_retry_sharing_with_budget(
+            &parent_dir,
+            OsStr::new("shared_host_key"),
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            4,
+            std::time::Duration::from_millis(5),
+        );
+        drop(persistent_lock);
+        assert!(
+            exhausted.is_err(),
+            "sharing violation past retry budget must fail closed"
+        );
     }
 }
