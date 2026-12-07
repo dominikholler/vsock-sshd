@@ -60,6 +60,26 @@ impl client::Handler for TestClientHandler {
     }
 }
 
+struct CapturingClientHandler {
+    captured_host_key: Arc<tokio::sync::Mutex<Option<String>>>,
+}
+
+impl client::Handler for CapturingClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        if let russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key {
+            if let Ok(openssh) = key.to_openssh() {
+                *self.captured_host_key.lock().await = Some(openssh);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn get_current_username() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
@@ -954,4 +974,315 @@ async fn e2e_socket_mode_ssh_command_execution_and_stdio_isolation() {
 #[tokio::test]
 async fn e2e_socket_mode_works_with_closed_stdout_at_startup() {
     run_e2e_socket_mode(true).await;
+}
+
+#[tokio::test]
+async fn e2e_concurrent_processes_initialize_single_host_key() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let binary_path = Arc::new(PathBuf::from(env!("CARGO_BIN_EXE_vsock-sshd")));
+    assert!(binary_path.exists(), "binary must exist at {binary_path:?}");
+
+    let tmp_dir = tempfile::tempdir().expect("create tempdir");
+    let etc_parent = tmp_dir.path().join("etc_like");
+    std::fs::create_dir(&etc_parent).expect("create pre-existing parent");
+    std::fs::set_permissions(&etc_parent, std::fs::Permissions::from_mode(0o755))
+        .expect("set 0755 on pre-existing parent");
+
+    let sub_dir = etc_parent.join("etc_sub");
+    let host_key_path = Arc::new(sub_dir.join("ssh_host_ed25519_key"));
+    let auth_dir = tmp_dir.path().join("auth");
+    std::fs::create_dir(&auth_dir).expect("create auth dir");
+    let auth_keys_path = Arc::new(auth_dir.join("authorized_keys"));
+
+    let mut rng = rand::rng();
+    let client_key = Arc::new(PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen"));
+    let client_pub_openssh = client_key
+        .public_key()
+        .to_openssh()
+        .expect("encode public key");
+    write_strict_auth_keys(&auth_keys_path, &format!("{client_pub_openssh}\n"));
+
+    let username = Arc::new(get_current_username());
+    const WORKERS: usize = 20;
+    let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+
+    let mut tasks = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        let bin = Arc::clone(&binary_path);
+        let hk = Arc::clone(&host_key_path);
+        let ak = Arc::clone(&auth_keys_path);
+        let ck = Arc::clone(&client_key);
+        let user = Arc::clone(&username);
+        let bar = Arc::clone(&barrier);
+
+        tasks.push(tokio::spawn(async move {
+            bar.wait().await;
+
+            let mut child = tokio::process::Command::new(bin.as_ref())
+                .arg("-i")
+                .arg("--host-key")
+                .arg(hk.as_ref())
+                .arg("--authorized-keys")
+                .arg(ak.as_ref())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .expect("spawn concurrent vsock-sshd");
+
+            let stream = ChildStream {
+                reader: child.stdout.take().expect("child stdout"),
+                writer: child.stdin.take().expect("child stdin"),
+            };
+            let captured = Arc::new(tokio::sync::Mutex::new(None));
+            let handler = CapturingClientHandler {
+                captured_host_key: Arc::clone(&captured),
+            };
+            let cfg = Arc::new(client::Config {
+                inactivity_timeout: Some(Duration::from_secs(15)),
+                ..Default::default()
+            });
+
+            let mut session = client::connect_stream(cfg, stream, handler)
+                .await
+                .expect("client handshake");
+            let auth_res = session
+                .authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(ck, None))
+                .await
+                .expect("publickey auth exchange");
+            assert!(
+                auth_res.success(),
+                "auth must succeed under concurrent boot"
+            );
+
+            let mut channel = session
+                .channel_open_session()
+                .await
+                .expect("open session channel");
+            channel.exec(true, "echo ok").await.expect("exec ok");
+
+            let mut out = Vec::new();
+            let mut code = None;
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                    _ => {}
+                }
+            }
+            assert_eq!(String::from_utf8_lossy(&out).trim(), "ok");
+            assert_eq!(code, Some(0));
+
+            drop(channel);
+            drop(session);
+
+            let status = child.wait().await.expect("wait child");
+            assert!(status.success(), "concurrent vsock-sshd process failed");
+
+            let key_str = captured
+                .lock()
+                .await
+                .clone()
+                .expect("server host key must be captured");
+            key_str
+        }));
+    }
+
+    let mut observed_keys = Vec::with_capacity(WORKERS);
+    for task in tasks {
+        observed_keys.push(task.await.expect("join concurrent worker"));
+    }
+
+    let persisted_pem =
+        std::fs::read_to_string(host_key_path.as_ref()).expect("read persisted host key");
+    let persisted_key = PrivateKey::from_openssh(&persisted_pem).expect("parse persisted key");
+    let expected_pub = persisted_key
+        .public_key()
+        .to_openssh()
+        .expect("encode expected public key");
+
+    for key in &observed_keys {
+        assert_eq!(key, &expected_pub, "all processes must serve the same key");
+    }
+
+    assert_eq!(
+        std::fs::metadata(&etc_parent).unwrap().mode() & 0o777,
+        0o755,
+        "pre-existing parent directory must retain its original mode"
+    );
+    assert_eq!(std::fs::metadata(&sub_dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        std::fs::metadata(host_key_path.as_ref()).unwrap().mode() & 0o777,
+        0o600
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(&sub_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "no temporary host key files may remain: {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_rejects_insecure_or_symlink_host_key_fail_closed() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_vsock-sshd"));
+    assert!(binary_path.exists(), "binary must exist at {binary_path:?}");
+
+    let tmp_dir = tempfile::tempdir().expect("create tempdir");
+    std::fs::set_permissions(tmp_dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("set 0700 on tempdir");
+    let mut rng = rand::rng();
+    let host_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("host keygen");
+    let host_pem = host_key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("encode host pem");
+
+    let insecure_key = tmp_dir.path().join("weak_host_key");
+    std::fs::write(&insecure_key, &host_pem).unwrap();
+    std::fs::set_permissions(&insecure_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let insecure_out = tokio::process::Command::new(&binary_path)
+        .arg("-i")
+        .arg("--host-key")
+        .arg(&insecure_key)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .expect("spawn vsock-sshd with 0644 host key");
+    assert!(
+        !insecure_out.status.success(),
+        "0644 host key must cause non-zero exit"
+    );
+    let insecure_stderr = String::from_utf8_lossy(&insecure_out.stderr);
+    assert!(
+        insecure_stderr.contains("unsafe permissions 644"),
+        "expected unsafe permissions diagnostic on stderr, got: {insecure_stderr}"
+    );
+    assert_eq!(
+        std::fs::metadata(&insecure_key).unwrap().mode() & 0o777,
+        0o644,
+        "insecure host key must not be repaired silently"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&insecure_key).unwrap(),
+        host_pem.as_str()
+    );
+
+    // Symlink to a valid 0600 host key must also fail closed.
+    let valid_key = tmp_dir.path().join("valid_host_key");
+    std::fs::write(&valid_key, &host_pem).unwrap();
+    std::fs::set_permissions(&valid_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sym_key = tmp_dir.path().join("sym_host_key");
+    symlink(&valid_key, &sym_key).unwrap();
+
+    let sym_out = tokio::process::Command::new(&binary_path)
+        .arg("-i")
+        .arg("--host-key")
+        .arg(&sym_key)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .expect("spawn vsock-sshd with symlink host key");
+    assert!(
+        !sym_out.status.success(),
+        "symlink host key must cause non-zero exit"
+    );
+    let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+    assert!(
+        sym_stderr.contains("is a symlink"),
+        "expected symlink diagnostic on stderr, got: {sym_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_creates_host_key_with_restrictive_umask() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_vsock-sshd"));
+    assert!(binary_path.exists(), "binary must exist at {binary_path:?}");
+
+    let tmp_dir = tempfile::tempdir().expect("create tempdir");
+    let etc_parent = tmp_dir.path().join("etc_like");
+    std::fs::create_dir(&etc_parent).expect("create pre-existing parent");
+    std::fs::set_permissions(&etc_parent, std::fs::Permissions::from_mode(0o755))
+        .expect("set 0755 on pre-existing parent");
+
+    let sub_dir = etc_parent.join("umask_sub").join("nested");
+    let host_key_path = sub_dir.join("ssh_host_ed25519_key");
+    let auth_dir = tmp_dir.path().join("auth");
+    std::fs::create_dir(&auth_dir).expect("create auth dir");
+    let auth_keys_path = auth_dir.join("authorized_keys");
+
+    let mut rng = rand::rng();
+    let client_key = Arc::new(PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen"));
+    let client_pub_openssh = client_key
+        .public_key()
+        .to_openssh()
+        .expect("encode public key");
+    write_strict_auth_keys(&auth_keys_path, &format!("{client_pub_openssh}\n"));
+    let username = get_current_username();
+
+    let mut cmd = tokio::process::Command::new(&binary_path);
+    cmd.arg("-i")
+        .arg("--host-key")
+        .arg(&host_key_path)
+        .arg("--authorized-keys")
+        .arg(&auth_keys_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o777);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn vsock-sshd under umask 0777");
+
+    let stream = ChildStream {
+        reader: child.stdout.take().expect("child stdout"),
+        writer: child.stdin.take().expect("child stdin"),
+    };
+    let cfg = Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(15)),
+        ..Default::default()
+    });
+    let mut session = client::connect_stream(cfg, stream, TestClientHandler)
+        .await
+        .expect("client handshake under umask 0777");
+    let auth_res = session
+        .authenticate_publickey(&username, PrivateKeyWithHashAlg::new(client_key, None))
+        .await
+        .expect("auth exchange");
+    assert!(auth_res.success());
+    drop(session);
+    let _ = child.wait().await;
+
+    assert_eq!(
+        std::fs::metadata(&etc_parent).unwrap().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::metadata(etc_parent.join("umask_sub"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(std::fs::metadata(&sub_dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        std::fs::metadata(&host_key_path).unwrap().mode() & 0o777,
+        0o600
+    );
 }

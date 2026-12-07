@@ -10,14 +10,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(unix)]
 pub use unix::{
-    default_host_key_path, lookup_user, read_authorized_keys_strict, spawn_exec,
-    spawn_internal_sftp, write_host_key_strict, OsUser,
+    default_host_key_path, lookup_user, read_authorized_keys_strict, read_host_key_strict,
+    spawn_exec, spawn_internal_sftp, write_host_key_strict, OsUser,
 };
 
 #[cfg(windows)]
 pub use windows::{
-    default_host_key_path, lookup_user, read_authorized_keys_strict, spawn_exec,
-    spawn_internal_sftp, write_host_key_strict, OsUser,
+    default_host_key_path, lookup_user, read_authorized_keys_strict, read_host_key_strict,
+    spawn_exec, spawn_internal_sftp, write_host_key_strict, OsUser,
 };
 
 pub type BoxAsyncWrite = Pin<Box<dyn AsyncWrite + Send>>;
