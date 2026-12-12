@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -147,9 +147,16 @@ async fn run_daemon(
     Ok(())
 }
 
-fn load_or_create_host_key(path: &PathBuf) -> Result<PrivateKey> {
-    if path.exists() {
-        let pem = std::fs::read_to_string(path)?;
+fn is_already_exists_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+    })
+}
+
+fn load_or_create_host_key(path: &Path) -> Result<PrivateKey> {
+    if let Some(pem) = platform::read_host_key_strict(path)? {
         return PrivateKey::from_openssh(&pem).context("invalid OpenSSH host key");
     }
 
@@ -161,8 +168,19 @@ fn load_or_create_host_key(path: &PathBuf) -> Result<PrivateKey> {
         .to_openssh(russh::keys::ssh_key::LineEnding::LF)
         .context("failed to encode host key")?;
 
-    platform::write_host_key_strict(path, pem.as_bytes())?;
-    Ok(key)
+    match platform::write_host_key_strict(path, pem.as_bytes()) {
+        Ok(()) => Ok(key),
+        Err(err) if is_already_exists_error(&err) => {
+            let existing_pem = platform::read_host_key_strict(path)?.with_context(|| {
+                format!(
+                    "host key {} missing after concurrent creation",
+                    path.display()
+                )
+            })?;
+            PrivateKey::from_openssh(&existing_pem).context("invalid OpenSSH host key")
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -214,5 +232,94 @@ mod tests {
     fn rejects_invalid_arguments() {
         assert!(parse_args_from(["--host-key"]).is_err());
         assert!(parse_args_from(["--unknown-flag"]).is_err());
+    }
+
+    fn host_key_test_dir() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        tmp
+    }
+
+    #[test]
+    fn load_or_create_host_key_persists_and_reloads_same_key() {
+        let tmp = host_key_test_dir();
+        let key_path = tmp.path().join("keys").join("ssh_host_ed25519_key");
+
+        let first = load_or_create_host_key(&key_path).unwrap();
+        let second = load_or_create_host_key(&key_path).unwrap();
+        assert_eq!(
+            first.public_key().to_openssh().unwrap(),
+            second.public_key().to_openssh().unwrap()
+        );
+    }
+
+    #[test]
+    fn load_or_create_host_key_fails_closed_on_malformed_without_regenerating() {
+        let tmp = host_key_test_dir();
+        let bad_key = tmp.path().join("keys").join("bad_host_key");
+        platform::write_host_key_strict(&bad_key, b"corrupt-pem-data").unwrap();
+
+        assert!(load_or_create_host_key(&bad_key).is_err());
+        assert_eq!(std::fs::read(&bad_key).unwrap(), b"corrupt-pem-data");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+            let valid_key = tmp.path().join("keys").join("weak_perms_key");
+            let original = load_or_create_host_key(&valid_key).unwrap();
+            let original_bytes = std::fs::read(&valid_key).unwrap();
+
+            std::fs::set_permissions(&valid_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_or_create_host_key(&valid_key).is_err());
+            assert_eq!(std::fs::read(&valid_key).unwrap(), original_bytes);
+            assert_eq!(std::fs::metadata(&valid_key).unwrap().mode() & 0o777, 0o644);
+
+            std::fs::set_permissions(&valid_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                load_or_create_host_key(&valid_key)
+                    .unwrap()
+                    .public_key()
+                    .to_openssh()
+                    .unwrap(),
+                original.public_key().to_openssh().unwrap()
+            );
+
+            let sym_key = tmp.path().join("keys").join("sym_host_key");
+            symlink(&valid_key, &sym_key).unwrap();
+            assert!(load_or_create_host_key(&sym_key).is_err());
+        }
+    }
+
+    #[test]
+    fn load_or_create_host_key_concurrent_threads_agree_on_identical_key() {
+        let tmp = host_key_test_dir();
+        let key_path = Arc::new(tmp.path().join("concurrent").join("ssh_host_ed25519_key"));
+        let workers = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let p = Arc::clone(&key_path);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    load_or_create_host_key(&p)
+                        .unwrap()
+                        .public_key()
+                        .to_openssh()
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        let keys: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for k in &keys[1..] {
+            assert_eq!(k, &keys[0]);
+        }
     }
 }
